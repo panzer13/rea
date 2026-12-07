@@ -32,7 +32,7 @@ import {
   type InventorySet,
 } from "../artifactInventoryEvidence.js";
 import type { ArtifactInspectionResult } from "../artifactInspection.js";
-import { filterSet, selectViewRows } from "./selectViewRows.js";
+import { matchingViewFields, selectViewRows } from "./selectViewRows.js";
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import {
   assertOwnedView,
@@ -179,12 +179,12 @@ export const formatRecordPageSource = (
     );
   const parsed = parseSource(parent);
   if (!parsed.ok) return parsed;
-  const { manifest, occurrences } = parsed.value.inventory;
-  const metadata = occurrences.find(
-    (row) => row.logical_path === ".",
-  )?.format_metadata;
+  const {
+    inventory: { manifest },
+    rootMetadata: metadata,
+  } = parsed.value;
   const total =
-    metadata === undefined || metadata === null
+    metadata === null
       ? null
       : (FORMAT_RECORD_HEADER_TOTALS[manifest.root_format]?.(metadata) ?? null);
   if (total === null)
@@ -275,7 +275,7 @@ interface InventorySource {
   readonly inventory: InventorySet;
   readonly evidenceIds: readonly string[];
   readonly inspection: ArtifactInspectionResult | null;
-  rootMetadata?: ArtifactFormatMetadata | null;
+  readonly rootMetadata: ArtifactFormatMetadata | null;
   nodeIndex?: ReadonlyMap<string, number>;
   index?: {
     byId: ReadonlyMap<string, number>;
@@ -325,21 +325,19 @@ const parseSourceUncached = (
   parent: AnalysisViewParent,
 ): Result<InventorySource, AnalysisError> => {
   try {
-    if (parent.operation === "inventory_artifact")
-      return ok({
-        inventory: parseArtifactInventoryResult(
-          parent.normalizedResult,
-          parent.subject,
-        ),
-        evidenceIds: [],
-        inspection: null,
-      });
-    return ok(
-      parseArtifactInspectionInventoryResult(
-        parent.normalizedResult,
-        parent.subject,
-      ),
-    );
+    const { normalizedResult, subject, operation } = parent;
+    const source =
+      operation === "inventory_artifact"
+        ? {
+            inventory: parseArtifactInventoryResult(normalizedResult, subject),
+            evidenceIds: [],
+            inspection: null,
+          }
+        : parseArtifactInspectionInventoryResult(normalizedResult, subject);
+    const rootMetadata =
+      source.inventory.occurrences.find((row) => row.logical_path === ".")
+        ?.format_metadata ?? null;
+    return ok({ ...source, rootMetadata });
   } catch (cause: unknown) {
     return sourceFailure(parent.normalizedResult, cause);
   }
@@ -381,14 +379,9 @@ export const projectArtifactInventoryView = (
   const parsed = parseSource(parent);
   if (!parsed.ok) return parsed;
   const source = parsed.value;
-  const { inventory, inspection } = source;
+  const { inventory, inspection, rootMetadata } = source;
   const evidenceIds =
     inspection === null ? [parent.evidenceId] : source.evidenceIds;
-  if (source.rootMetadata === undefined)
-    source.rootMetadata =
-      inventory.occurrences.find((row) => row.logical_path === ".")
-        ?.format_metadata ?? null;
-  const rootMetadata = source.rootMetadata;
   // Producer traversal coverage is the owner's fact for every format; missing
   // coverage would read as unknown, so every view carries it inline.
   const sourceCoverage = { source_coverage: inventory.coverage };
@@ -400,6 +393,7 @@ export const projectArtifactInventoryView = (
     inventory.manifest.root_format === "iso9660" ||
     inventory.manifest.root_format === "tar" ||
     inventory.manifest.root_format === "ar" ||
+    inventory.manifest.root_format === "dotnet-resources" ||
     inventory.manifest.root_format === "nso" ||
     inventory.manifest.root_format === "nro" ||
     inventory.manifest.root_format === "pyinstaller" ||
@@ -414,12 +408,16 @@ export const projectArtifactInventoryView = (
     inventory.manifest.root_format === "fit" ||
     inventory.manifest.root_format === "swf" ||
     inventory.manifest.root_format === "mcuboot" ||
+    inventory.manifest.root_format === "game-boy-rom" ||
+    inventory.manifest.root_format === "gba-rom" ||
     inventory.manifest.root_format === "nds" ||
     inventory.manifest.root_format === "mega-drive-rom" ||
     inventory.manifest.root_format === "n64-rom" ||
+    inventory.manifest.root_format === "psx-exe" ||
     inventory.manifest.root_format === "qualcomm-mbn" ||
     inventory.manifest.root_format === "apple-img4" ||
     inventory.manifest.root_format === "mql-program" ||
+    inventory.manifest.root_format === "esp8266-image" ||
     inventory.manifest.root_format === "android-ota-payload" ||
     inventory.manifest.root_format === "android-vbmeta" ||
     inventory.manifest.root_format === "android-dtbo" ||
@@ -554,18 +552,6 @@ export const projectArtifactInventoryView = (
   });
 };
 
-const selectInventoryRows = <Source, Row>(
-  rows: readonly Source[],
-  indices: readonly number[] | undefined,
-  view: { readonly offset: number; readonly limit: number },
-  project: (row: Source) => Row,
-) =>
-  indices === undefined
-    ? selectViewRows(rows, view, undefined, project)
-    : selectViewRows(indices, view, undefined, (index) =>
-        project(rows[index]!),
-      );
-
 const occurrencePage = (source: InventorySource, view: OccurrenceView) => {
   const rows = source.inventory.occurrences;
   const selected = occurrenceIndices(source, view);
@@ -573,8 +559,12 @@ const occurrencePage = (source: InventorySource, view: OccurrenceView) => {
     view.order_by === undefined
       ? selected
       : sizeOrder(rows, selected, view.order_by);
-  return selectInventoryRows(rows, indices, view, (row) =>
-    selectOccurrenceFields(row, view.fields),
+  return selectViewRows(
+    rows,
+    view,
+    undefined,
+    (row) => selectOccurrenceFields(row, view.fields),
+    indices,
   );
 };
 
@@ -604,10 +594,15 @@ const nodePage = (
 ) => {
   const indices = nodeIndices(source, view.artifact_ids);
   const rows = source.inventory.nodes;
-  return selectInventoryRows(rows, indices, view, (row) =>
-    view.fields === undefined
-      ? row
-      : { ...selectFields(row, view.fields), artifact_id: row.artifact_id },
+  return selectViewRows(
+    rows,
+    view,
+    undefined,
+    (row) =>
+      view.fields === undefined
+        ? row
+        : { ...selectFields(row, view.fields), artifact_id: row.artifact_id },
+    indices,
   );
 };
 
@@ -652,23 +647,22 @@ const occurrenceIndices = (
   if (selectors.every((selector) => selector === undefined)) return undefined;
   if (selectors.some((selector) => selector?.length === 0)) return [];
   const rows = source.inventory.occurrences;
-  const paths = filterSet(view.logical_paths);
-  const kinds = filterSet(view.entry_kinds);
-  const artifactKinds = filterSet(view.artifact_kinds);
+  const matchesFields = matchingViewFields<ArtifactOccurrence>([
+    ["logical_path", view.logical_paths],
+    ["entry_kind", view.entry_kinds],
+    ["artifact_kind", view.artifact_kinds],
+  ]);
   const globs = view.path_globs?.map(compileInventoryPathGlob);
-  const matches = (index: number) => {
-    const row = rows[index]!;
-    return (
-      (paths === undefined || paths.has(row.logical_path)) &&
-      (kinds === undefined || kinds.has(row.entry_kind)) &&
-      (artifactKinds === undefined || artifactKinds.has(row.artifact_kind)) &&
-      (globs === undefined ||
-        (row.logical_path !== "." &&
-          globs.some((glob) => glob(row.logical_path))))
-    );
-  };
   return exactCandidates(source, view)
-    .filter(matches)
+    .filter((index) => {
+      const row = rows[index]!;
+      return (
+        matchesFields?.(row) !== false &&
+        (globs === undefined ||
+          (row.logical_path !== "." &&
+            globs.some((glob) => glob(row.logical_path))))
+      );
+    })
     .sort((left, right) => left - right);
 };
 
@@ -722,9 +716,8 @@ const nodeIndices = (
 
 const selectFields = <Row extends object>(
   row: Row,
-  fields: (keyof Row)[] | undefined,
+  fields: readonly (keyof Row)[],
 ): Partial<Row> => {
-  if (fields === undefined) return row;
   const selected: Partial<Row> = {};
   for (const field of fields) {
     const value = row[field];
