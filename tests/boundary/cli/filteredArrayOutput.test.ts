@@ -1,6 +1,7 @@
+import { CliOutcome } from "../../../src/cliLogging.js";
 import { registerCliCommand } from "../../../src/cli/commandRegistry.js";
 import { createCommandCli } from "../../support/cli/commandCli.js";
-import { captureOutput } from "../../support/cli/capturedOutput.js";
+import { captureResultOutput } from "../../support/cli/capturedOutput.js";
 import { Writable } from "node:stream";
 
 import { estimateTokenCount } from "tokenx";
@@ -35,14 +36,10 @@ const runRows = async (
   expectedExitCode = 0,
 ): Promise<string> => {
   const args = ["rows", ...flags];
-  const { destination, text: capturedText } = captureOutput();
-  const output = createCliResultOutput(
-    parseCliOutputArguments(args),
-    destination,
-  );
+  const { output, text: capturedText } = captureResultOutput(args);
   if (output === undefined) throw new Error("Missing CLI output owner");
   const cli = createCommandCli(output);
-  registerCliCommand(cli, "rows", { run: () => value });
+  registerCliCommand(cli, "rows", { run: () => new CliOutcome(value) });
   let fallback = "";
   await cli.serve(args, {
     exit: (code) => {
@@ -80,6 +77,49 @@ const namedRowsDocument = freezeRecursively({
   rows: [{ name: "first" }, { name: "second" }, { name: "third" }],
 });
 
+it("selects fields after comma and space in CLI output", async () => {
+  const output = await runFilteredCli(
+    { name: "sample", source: "local" },
+    "json",
+    "name, source",
+  );
+  expect(JSON.parse(output)).toEqual({ name: "sample", source: "local" });
+});
+
+it("preserves exact whitespace keys in a multi-field filter", async () => {
+  const value = {
+    setting: "example",
+    " source": "literal source",
+    source: "ordinary source",
+    "\tnote": "literal note",
+    note: "ordinary note",
+    "user name": "Ada",
+  };
+  const output = await runFilteredCli(
+    value,
+    "json",
+    "setting, source,\tnote, user name",
+  );
+  expect(JSON.parse(output)).toEqual({
+    setting: "example",
+    " source": "literal source",
+    "\tnote": "literal note",
+    "user name": "Ada",
+  });
+});
+
+it("keeps a literal selector when an array record owns the exact key", async () => {
+  const value = [
+    { setting: 1, source: "ordinary" },
+    { setting: 2, " source": "literal", source: "ordinary" },
+  ];
+  const output = await runFilteredCli(value, "json", "setting, source");
+  expect(JSON.parse(output)).toEqual([
+    { setting: 1 },
+    { setting: 2, " source": "literal" },
+  ]);
+});
+
 it.each([
   ["rows[0].name", ["first"]],
   ["rows[1].name", ["second"]],
@@ -87,6 +127,8 @@ it.each([
   ["rows[1,].name", ["second", "third"]],
   ["rows[-1,].name", ["third"]],
   ["rows[,2].name", ["first", "second"]],
+  ["rows[-9,2].name", ["first", "second"]],
+  ["rows[2,1].name", []],
   ["rows[].name", ["first", "second", "third"]],
   ["rows[-4].name", []],
   ["rows[3].name", []],
@@ -99,7 +141,7 @@ it("keeps index and open-ended selections consistent in JSON Lines", async () =>
   const output = await runFilteredCli(
     namedRowsDocument,
     "jsonl",
-    "rows[0].name,rows[-1,].name",
+    "rows[0].name, rows[-1,].name",
   );
   const records = parseJsonLines(output);
   expect(records.slice(0, -1)).toEqual([{ name: "first" }, { name: "third" }]);
@@ -167,6 +209,30 @@ it.each(["csv", "tsv"] as const)(
     expect(header).toBe(format === "csv" ? "note,name" : "note\tname");
     expect(row).toBe(format === "csv" ? "café,alpha" : "café\talpha");
     expect(output).not.toContain("not selected");
+  },
+);
+
+it.each(["csv", "tsv"] as const)(
+  "keeps single empty cells as records in %s exports",
+  async (format) => {
+    const rows = [
+      { name: "" },
+      { name: null },
+      {},
+      { name: 0 },
+      { name: false },
+    ];
+    const output = await runFilteredCli({ rows }, format, "rows", ["name"]);
+    const ending = format === "csv" ? "\r\n" : "\n";
+    expect(output.split(ending).slice(1)).toEqual([
+      "name",
+      '""',
+      '""',
+      '""',
+      "0",
+      "false",
+      "",
+    ]);
   },
 );
 
@@ -369,11 +435,11 @@ it.each(["selected", "toString", "constructor"])(
   async (filter) => {
     const value = [[{ selected: false }, {}], [{ selected: 0 }], []];
     const before = structuredClone(value);
-    const { destination, text: capturedText } = captureOutput();
-    const output = createCliResultOutput(
-      parseCliOutputArguments(["--json", "--filter-output", filter]),
-      destination,
-    );
+    const { output, text: capturedText } = captureResultOutput([
+      "--json",
+      "--filter-output",
+      filter,
+    ]);
     await output?.write(value, {
       command: "rows",
       duration: "0ms",
@@ -462,6 +528,23 @@ const overlappingPaths = [
   "rows[0,3].left,rows[1,4].right",
   "rows[1,4].right,rows[0,3].left",
 ] as const;
+
+it("projects sibling fields over the same open slice without losing empty rows", async () => {
+  const rows = [
+    { skip: true },
+    { left: 1, right: 2, extra: 3 },
+    null,
+    { left: 4 },
+  ];
+  const output = await runFilteredCli(
+    { rows },
+    "json",
+    "rows[-3,].right,rows[-3,].left,rows[-3,].right",
+  );
+  expect(JSON.parse(output)).toEqual({
+    rows: [{ left: 1, right: 2 }, {}, { left: 4 }],
+  });
+});
 
 it("projects consecutive slices through nested root arrays and merges cell fields", async () => {
   const value = freezeRecursively([
@@ -638,6 +721,11 @@ it("retains sparse slice positions while ignoring an absent explicit index", asy
   const rows = new Array(3);
   rows[2] = { value: 3 };
   expect(
+    JSON.parse(await runFilteredCli({ rows }, "json", "rows[1,]")),
+  ).toEqual({
+    rows: [null, { value: 3 }],
+  });
+  expect(
     JSON.parse(
       await runFilteredCli(
         { rows },
@@ -657,11 +745,7 @@ it.each(["json", "jsonl", "yaml", "toon", "md"] as const)(
       "--filter-output",
       "rows[0,1],rows.length",
     ];
-    const { destination, text: capturedText } = captureOutput();
-    const output = createCliResultOutput(
-      parseCliOutputArguments(args),
-      destination,
-    );
+    const { output, text: capturedText } = captureResultOutput(args);
     await output?.write({ rows: [1, 2] }, { command: "rows", duration: "0ms" });
     expect(output?.error).toMatchObject({
       code: "invalid_request",
