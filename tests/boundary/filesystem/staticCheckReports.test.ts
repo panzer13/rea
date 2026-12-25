@@ -148,13 +148,16 @@ it.each(["lint", "typed-lint"])(
       ["--debug=files", "src/fault.js"],
       ["--rules"],
       ["--print-config"],
+      ["--type-aware", "--print-config"],
       ["--print-config", "--config", "missing-config.json"],
     ]) {
       const native = spawnSync(
         process.execPath,
         [
           join(repository, "node_modules/oxlint/bin/oxlint"),
-          ...(mode === "typed-lint" ? ["--type-aware"] : []),
+          ...(mode === "typed-lint" && !args.includes("--type-aware")
+            ? ["--type-aware"]
+            : []),
           ...args,
         ],
         { cwd: root, encoding: "utf8", timeout: 15_000 },
@@ -200,6 +203,27 @@ it.each(["lint", "typed-lint"])(
     );
   },
 );
+
+it.each([
+  { args: [], threads: 1 },
+  { args: ["--threads=1"], threads: 1 },
+  { args: ["--threads", "2"], threads: 2 },
+  { args: ["--type-aware"], threads: 1 },
+  { args: ["--type-aware", "--threads=2", "--format=json"], threads: 2 },
+])("preserves typed lint options with $args", async ({ args, threads }) => {
+  const root = await fixture();
+  await writeFile(join(root, "src/example.js"), "export const example = 1;\n");
+  const result = invoke(root, "typed-lint", ...args, "--", "src/example.js");
+  expect(result.status, result.stderr).toBe(0);
+  const report = await readFile(
+    join(root, ".cache/static-checks/typed-oxlint.json"),
+    "utf8",
+  );
+  expect(JSON.parse(report)).toMatchObject({
+    number_of_files: 1,
+    threads_count: threads,
+  });
+});
 
 it("does not create a report for an Oxlint information query", async () => {
   const root = await fixture();
@@ -534,8 +558,17 @@ it("uses repository paths on the same Windows volume without rewriting foreign p
   ).toBe(String.raw`src/a\b.ts`);
 });
 
-it("preserves the duplication threshold and complete clone locations", async () => {
+it.each([
+  { dir: "tests", args: [], status: 1 },
+  {
+    dir: "extra",
+    args: ["--threshold", "100", "--", "extra"],
+    status: 0,
+  },
+  { dir: "--list", args: ["--", "--list"], status: 1 },
+])("checks clone paths for $dir", async ({ dir, args, status }) => {
   const root = await fixture();
+  await mkdir(join(root, dir), { recursive: true });
   const source = [
     "export function calculate(value) {",
     ...Array.from({ length: 34 }, (_, index) => `  value += ${index + 1};`),
@@ -544,11 +577,11 @@ it("preserves the duplication threshold and complete clone locations", async () 
   ].join("\n");
   await Promise.all([
     writeFile(join(root, "src/same.ts"), source),
-    writeFile(join(root, "tests/same.ts"), source),
+    writeFile(join(root, dir, "same.ts"), source),
   ]);
-  const result = invoke(root, "duplicates");
+  const result = invoke(root, "duplicates", ...args);
   expect(result.error).toBeUndefined();
-  expect(result.status).toBe(1);
+  expect(result.status, result.stderr).toBe(status);
   expect(result.stdout).toContain("Duplication:");
   expect(result.stdout.split("\n").length).toBeLessThan(15);
   const report = z
@@ -576,7 +609,7 @@ it("preserves the duplication threshold and complete clone locations", async () 
       report.duplicates[0]?.firstFile.name,
       report.duplicates[0]?.secondFile.name,
     ].sort(),
-  ).toEqual(["src/same.ts", "tests/same.ts"]);
+  ).toEqual(["src/same.ts", `${dir}/same.ts`].sort());
 });
 
 it.each([
