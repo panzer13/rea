@@ -271,7 +271,7 @@ it("awaits active cancellation cleanup when execution rejects", async () => {
   const controller = new AbortController();
   const queue = new GhidraRequestQueue(
     (_method, _parameters, options) => {
-      options.onAdmitted?.(91);
+      options.onAdmitted?.(91, 0);
       return execution.hold();
     },
     failure,
@@ -310,10 +310,11 @@ it("holds reopened work behind the cancelled request until cleanup settles", asy
   const execution = phaseGate<void, ExecutionResult>();
   const cleanup = phaseGate<void, CleanupResult>();
   const called: string[] = [];
+
   const queue = new GhidraRequestQueue(
     (method, _parameters, options) => {
       called.push(method);
-      options.onAdmitted?.(called.length);
+      options.onAdmitted?.(called.length, 2);
       return method === "active" ? execution.hold() : Promise.resolve(ok(null));
     },
     failure,
@@ -330,8 +331,14 @@ it("holds reopened work behind the cancelled request until cleanup settles", asy
     error: { kind: "process" },
   });
   queue.reopen();
-  const first = queue.run("first", {}, {});
-  const second = queue.run("second", {}, {});
+  const admissions: ReturnType<GhidraRequestQueue["activity"]>[] = [];
+  const readAheadCounts: number[] = [];
+  const onAdmitted = (_requestId: number, readAhead: number) => {
+    admissions.push(queue.activity());
+    readAheadCounts.push(readAhead);
+  };
+  const first = queue.run("first", {}, { onAdmitted });
+  const second = queue.run("second", {}, { onAdmitted });
   expect(called).toEqual(["active"]);
   expect(queue.activity()).toMatchObject({
     operation: "active",
@@ -348,6 +355,21 @@ it("holds reopened work behind the cancelled request until cleanup settles", asy
     ok(null),
   ]);
   expect(called).toEqual(["active", "first", "second"]);
+  expect(readAheadCounts).toEqual([2, 2]);
+  expect(admissions).toMatchObject([
+    {
+      requestId: 2,
+      operation: "first",
+      callerState: "waiting",
+      queuedRequests: 1,
+    },
+    {
+      requestId: 3,
+      operation: "second",
+      callerState: "waiting",
+      queuedRequests: 0,
+    },
+  ]);
   expect(queue.activity()).toBeNull();
 });
 
@@ -758,7 +780,7 @@ describe("Ghidra request queue interruptible cancellation", () => {
     const controller = new AbortController();
     const active = queue.run("decompile", {}, { signal: controller.signal });
     expect(queue.activity()).toBeNull();
-    executed[0]?.options.onAdmitted?.(12);
+    executed[0]?.options.onAdmitted?.(12, 0);
     const queuedController = new AbortController();
     const queued = queue.run(
       "decompile",
